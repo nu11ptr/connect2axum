@@ -297,7 +297,7 @@ dependencies = [
 
 [[package]]
 name = "connect2axum-codegen"
-version = "0.6.1"
+version = "0.6.2"
 dependencies = [
  "buffa",
  "buffa-codegen",
