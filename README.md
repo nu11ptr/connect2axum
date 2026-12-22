@@ -83,6 +83,10 @@ Path variables may bind a field inside singular messages, such as
 `get: "/symbols/{datasource.symbol.ticker}"`. The rest of `datasource` still
 comes from the body or query; the path value overrides only that field.
 
+A path variable may be a proto3 `optional` field or a oneof member. A oneof
+member in the path sets the oneof, so the other members are ignored in the body
+and query. A path cannot go through a message that is itself a oneof member.
+
 Query parameters accept dotted paths into nested messages, using protobuf or
 JSON field names: `?datasource.symbol.exchange=NASDAQ&datasource.workspaceName=demo`.
 

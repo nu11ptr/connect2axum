@@ -76,6 +76,34 @@ impl<'a> TypeResolver<'a> {
         )))
     }
 
+    /// Path of the enum variant Buffa generates for a oneof member.
+    pub fn oneof_variant(
+        &self,
+        message_type: &str,
+        oneof_name: &str,
+        field_name: &str,
+    ) -> CodegenResult<RustPath> {
+        let proto_fqn = dotted_proto_fqn(message_type);
+        let context = self.context();
+        let split = context
+            .rust_type_relative_split(&proto_fqn, "", 0)
+            .ok_or_else(|| type_resolution_error(message_type, "Buffa oneof type"))?;
+
+        // Buffa names these modules after the message and the messages it is
+        // nested in, which are the last segments of the full proto name.
+        let depth = split.within_package.split("::").count();
+        let names = proto_fqn.split('.').collect::<Vec<_>>();
+        let modules = names[names.len().saturating_sub(depth)..]
+            .iter()
+            .map(|name| make_field_ident(&context.nested_module_name("", name)).to_string());
+
+        let mut segments = vec![SENTINEL_MOD.to_owned(), "oneof".to_owned()];
+        segments.extend(modules);
+        segments.push(pascal_case(oneof_name));
+        segments.push(make_field_ident(&pascal_case(field_name)).to_string());
+        Ok(RustPath::new(join_path(&split.to_package, segments)))
+    }
+
     pub fn connect_service_trait(&self, service_full_name: &str) -> RustPath {
         let (package, service_name) = split_proto_type(service_full_name);
         let mut segments = package_to_modules(package);
@@ -184,6 +212,20 @@ fn package_to_modules(package: &str) -> Vec<String> {
 
 fn rust_type_ident(proto_name: &str) -> String {
     make_field_ident(&proto_name.to_upper_camel_case()).to_string()
+}
+
+/// Buffa's casing for oneof enums and variants, which keeps the case of all but
+/// the first letter of each word.
+fn pascal_case(name: &str) -> String {
+    name.split('_')
+        .map(|word| {
+            let mut chars = word.chars();
+            chars
+                .next()
+                .map(|first| first.to_uppercase().chain(chars).collect::<String>())
+                .unwrap_or_default()
+        })
+        .collect()
 }
 
 fn join_path(root: &str, segments: Vec<String>) -> String {

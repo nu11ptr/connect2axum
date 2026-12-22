@@ -43,11 +43,35 @@ pub struct PathField {
     /// Field names from the request message down to the bound field.
     pub segments: Vec<SharedStr>,
     pub field: ShapeField,
+    pub slot: FieldSlot,
+    /// True when a message above the bound field is itself a oneof member.
+    pub inside_oneof: bool,
 }
 
 impl PathField {
     pub fn is_nested(&self) -> bool {
         self.segments.len() > 1
+    }
+}
+
+/// Where Buffa's generated message struct keeps a field.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum FieldSlot {
+    /// A struct field of the field's own type.
+    Plain,
+    /// A struct field of type `Option<T>`: a proto3 `optional` scalar or enum.
+    Optional,
+    /// A variant of the enum held by the oneof's struct field.
+    Oneof { name: SharedStr, variant: RustPath },
+}
+
+impl FieldSlot {
+    /// The proto name of the struct field that holds `field_name`.
+    pub fn struct_field<'a>(&'a self, field_name: &'a str) -> &'a str {
+        match self {
+            Self::Plain | Self::Optional => field_name,
+            Self::Oneof { name, .. } => name.as_ref(),
+        }
     }
 }
 
@@ -65,6 +89,12 @@ pub enum RequestPartShape {
         rust_type: RustPath,
         fields: Vec<ShapeField>,
     },
+    /// Some fields of the request, read as the whole request message because a
+    /// generated DTO cannot hold one of them. Other fields are ignored.
+    PartialRequest {
+        rust_type: RustPath,
+        fields: Vec<ShapeField>,
+    },
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -78,12 +108,14 @@ pub enum RequestReconstruction {
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct FieldAssignment {
     pub field: SharedStr,
+    pub slot: FieldSlot,
     pub source: FieldSource,
     /// Singular message fields are stored in Buffa's `MessageField` wrapper.
     pub singular_message: bool,
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+/// Ordered by precedence, for oneofs whose members have different sources.
+#[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
 pub enum FieldSource {
     Path,
     Body,
@@ -180,13 +212,13 @@ impl<'a> RequestPlanner<'a> {
         let path_fields = self.take_path_fields(&mut work, binding)?;
         let body_shape = self.plan_body(&mut work, binding)?;
         let query_shape = self.plan_query(&mut work)?;
-        let reconstruction = reconstruction_for(
+        let reconstruction = self.reconstruction_for(
             &request_message,
             binding,
             &path_fields,
             &body_shape,
             &query_shape,
-        );
+        )?;
         validate_streaming_shape(method, binding, &path_fields, &query_shape, &body_shape)?;
 
         Ok(RequestShape {
@@ -243,15 +275,24 @@ impl<'a> RequestPlanner<'a> {
                 if path_variable.contains('.') {
                     // The top-level field stays in `work`; the rest of it still
                     // comes from the body or query.
-                    let field = resolve_field_path(&work.message, path_variable, |name| {
+                    let path = resolve_field_path(&work.message, path_variable, |name| {
                         self.ir.message(name)
-                    })?
-                    .pop()
-                    .cloned()
-                    .expect("field paths have at least one segment");
+                    })?;
+                    let (field, parents) = path
+                        .split_last()
+                        .expect("field paths have at least one segment");
+                    let owner = match parents.last().map(|parent| &parent.kind) {
+                        Some(FieldKind::Message(name) | FieldKind::Group(name)) => {
+                            self.ir.message(name.as_ref())
+                        }
+                        _ => None,
+                    }
+                    .unwrap_or(&work.message);
                     return Ok(PathField {
                         segments,
-                        field: self.shape_field(field)?,
+                        slot: self.field_slot(owner, field)?,
+                        inside_oneof: parents.iter().any(|parent| parent.oneof.is_some()),
+                        field: self.shape_field((*field).clone())?,
                     });
                 }
                 let field = work.remove_field(path_variable.as_ref()).ok_or_else(|| {
@@ -266,6 +307,8 @@ impl<'a> RequestPlanner<'a> {
                 })?;
                 Ok(PathField {
                     segments,
+                    slot: self.field_slot(&work.message, &field)?,
+                    inside_oneof: false,
                     field: self.shape_field(field)?,
                 })
             })
@@ -289,11 +332,11 @@ impl<'a> RequestPlanner<'a> {
                     }))
                 } else {
                     let fields = self.shape_fields(work.remove_all_fields())?;
-                    Ok(Some(self.generated_dto_part(
+                    Ok(Some(self.fields_part(
                         GeneratedDtoKind::Body,
                         &work.message,
                         fields,
-                    )))
+                    )?))
                 }
             }
             HttpBody::Field(body_field) => {
@@ -325,11 +368,11 @@ impl<'a> RequestPlanner<'a> {
                     }))
                 } else {
                     let fields = vec![self.shape_field(field)?];
-                    Ok(Some(self.generated_dto_part(
+                    Ok(Some(self.fields_part(
                         GeneratedDtoKind::Body,
                         &work.message,
                         fields,
-                    )))
+                    )?))
                 }
             }
         }
@@ -346,26 +389,65 @@ impl<'a> RequestPlanner<'a> {
             }))
         } else {
             let fields = self.shape_fields(work.remove_all_fields())?;
-            Ok(Some(self.generated_dto_part(
+            Ok(Some(self.fields_part(
                 GeneratedDtoKind::Query,
                 &work.message,
                 fields,
-            )))
+            )?))
         }
     }
 
-    fn generated_dto_part(
+    fn fields_part(
         &mut self,
         kind: GeneratedDtoKind,
         source_message: &Message,
         fields: Vec<ShapeField>,
-    ) -> RequestPartShape {
+    ) -> CodegenResult<RequestPartShape> {
+        if !fields.iter().all(|field| self.fits_dto(&field.field)) {
+            return Ok(RequestPartShape::PartialRequest {
+                rust_type: self
+                    .resolver
+                    .owned_message_type(source_message.full_name.as_ref())?,
+                fields,
+            });
+        }
+
         let dto = self.get_or_create_dto(kind, source_message, fields);
-        RequestPartShape::GeneratedDto {
+        Ok(RequestPartShape::GeneratedDto {
             name: dto.name.clone(),
             rust_type: dto.rust_type.clone(),
             fields: dto.fields.clone(),
+        })
+    }
+
+    /// Returns whether a generated DTO field has the type Buffa gives `field`.
+    /// It does not for `optional` scalars, oneof members and maps.
+    fn fits_dto(&self, field: &Field) -> bool {
+        let is_map = match &field.kind {
+            FieldKind::Message(name) => self
+                .ir
+                .message(name.as_ref())
+                .is_some_and(|message| message.map_entry),
+            _ => false,
+        };
+        !is_map && field.oneof.is_none() && !is_optional_scalar(field)
+    }
+
+    fn field_slot(&self, message: &Message, field: &Field) -> CodegenResult<FieldSlot> {
+        if is_optional_scalar(field) {
+            return Ok(FieldSlot::Optional);
         }
+        let Some(oneof) = field.oneof.and_then(|index| message.oneofs.get(index)) else {
+            return Ok(FieldSlot::Plain);
+        };
+        Ok(FieldSlot::Oneof {
+            name: oneof.name.clone(),
+            variant: self.resolver.oneof_variant(
+                message.full_name.as_ref(),
+                oneof.name.as_ref(),
+                field.name.as_ref(),
+            )?,
+        })
     }
 
     fn get_or_create_dto(
@@ -409,6 +491,60 @@ impl<'a> RequestPlanner<'a> {
             .map(|field| self.shape_field(field))
             .collect()
     }
+
+    fn reconstruction_for(
+        &self,
+        request_message: &Message,
+        binding: &HttpBinding,
+        path_fields: &[PathField],
+        body_shape: &Option<RequestPartShape>,
+        query_shape: &Option<RequestPartShape>,
+    ) -> CodegenResult<RequestReconstruction> {
+        if request_message.fields.is_empty() {
+            return Ok(RequestReconstruction::Empty);
+        }
+
+        if path_fields.iter().all(PathField::is_nested) {
+            if matches!(body_shape, Some(RequestPartShape::VerbatimRequest { .. })) {
+                return Ok(RequestReconstruction::VerbatimBody);
+            }
+            if matches!(query_shape, Some(RequestPartShape::VerbatimRequest { .. })) {
+                return Ok(RequestReconstruction::VerbatimQuery);
+            }
+        }
+
+        let fields = request_message
+            .fields
+            .iter()
+            .filter(|field| {
+                // The members of a oneof share one struct field, so only one
+                // of them is assigned: the first with the best source.
+                field.oneof.is_none()
+                    || request_message
+                        .fields
+                        .iter()
+                        .filter(|member| member.oneof == field.oneof)
+                        .min_by_key(|member| field_source(member, binding))
+                        .is_some_and(|member| member.name == field.name)
+            })
+            .map(|field| {
+                Ok(FieldAssignment {
+                    field: field.name.clone(),
+                    slot: self.field_slot(request_message, field)?,
+                    source: field_source(field, binding),
+                    singular_message: field.label != Some(FieldLabel::Repeated)
+                        && matches!(field.kind, FieldKind::Message(_) | FieldKind::Group(_)),
+                })
+            })
+            .collect::<CodegenResult<Vec<_>>>()?;
+
+        Ok(RequestReconstruction::FromParts { fields })
+    }
+}
+
+/// Message fields are never `Option`: Buffa's `MessageField` tracks presence.
+fn is_optional_scalar(field: &Field) -> bool {
+    field.proto3_optional && !matches!(field.kind, FieldKind::Message(_) | FieldKind::Group(_))
 }
 
 fn validate_streaming_shape(
@@ -483,11 +619,18 @@ impl RequestWork {
         }
     }
 
+    /// Takes a field. The other members of its oneof go with it, since only
+    /// one of them can be set.
     fn remove_field(&mut self, name: &str) -> Option<Field> {
-        self.fields
+        let index = self
+            .fields
             .iter()
-            .position(|field| field.name.as_ref() == name)
-            .map(|index| self.fields.remove(index))
+            .position(|field| field.name.as_ref() == name)?;
+        let removed = self.fields.remove(index);
+        if removed.oneof.is_some() {
+            self.fields.retain(|field| field.oneof != removed.oneof);
+        }
+        Some(removed)
     }
 
     fn remove_all_fields(&mut self) -> Vec<Field> {
@@ -505,40 +648,6 @@ impl RequestWork {
     fn intact_single_field(&self) -> bool {
         self.is_intact() && self.original_field_count == 1
     }
-}
-
-fn reconstruction_for(
-    request_message: &Message,
-    binding: &HttpBinding,
-    path_fields: &[PathField],
-    body_shape: &Option<RequestPartShape>,
-    query_shape: &Option<RequestPartShape>,
-) -> RequestReconstruction {
-    if request_message.fields.is_empty() {
-        return RequestReconstruction::Empty;
-    }
-
-    if path_fields.iter().all(PathField::is_nested) {
-        if matches!(body_shape, Some(RequestPartShape::VerbatimRequest { .. })) {
-            return RequestReconstruction::VerbatimBody;
-        }
-        if matches!(query_shape, Some(RequestPartShape::VerbatimRequest { .. })) {
-            return RequestReconstruction::VerbatimQuery;
-        }
-    }
-
-    let fields = request_message
-        .fields
-        .iter()
-        .map(|field| FieldAssignment {
-            field: field.name.clone(),
-            source: field_source(field, binding),
-            singular_message: field.label != Some(FieldLabel::Repeated)
-                && matches!(field.kind, FieldKind::Message(_) | FieldKind::Group(_)),
-        })
-        .collect();
-
-    RequestReconstruction::FromParts { fields }
 }
 
 fn field_source(field: &Field, binding: &HttpBinding) -> FieldSource {
@@ -594,12 +703,17 @@ mod tests {
     use buffa::{MessageField, UnknownField, UnknownFieldData};
     use connectrpc_codegen::codegen::descriptor::{
         DescriptorProto, EnumDescriptorProto, FieldDescriptorProto, FileDescriptorProto,
-        MethodDescriptorProto, MethodOptions, ServiceDescriptorProto,
+        MessageOptions, MethodDescriptorProto, MethodOptions, OneofDescriptorProto,
+        ServiceDescriptorProto,
         field_descriptor_proto::{Label, Type},
     };
 
-    use super::{FieldSource, RequestPartShape, RequestReconstruction, plan_file_shapes};
+    use super::{
+        FieldSlot, FieldSource, FileShapes, RequestPartShape, RequestReconstruction,
+        plan_file_shapes,
+    };
     use crate::CodeGeneratorRequest;
+    use crate::error::CodegenResult;
     use crate::internal::http::HTTP_EXTENSION_NUMBER;
     use crate::internal::ir::build_ir;
     use crate::internal::options::CodegenOptions;
@@ -810,6 +924,86 @@ mod tests {
     }
 
     #[test]
+    fn fields_a_dto_cannot_hold_are_read_as_the_request_message() {
+        let mut optional = field("maybe", 2, Type::TYPE_BOOL, None);
+        optional.proto3_optional = Some(true);
+        optional.oneof_index = Some(0);
+        let mut member = field("choice", 2, Type::TYPE_STRING, None);
+        member.oneof_index = Some(0);
+        let mut map = field(
+            "labels",
+            2,
+            Type::TYPE_MESSAGE,
+            Some(".test.v1.LabelsEntry"),
+        );
+        map.label = Some(Label::LABEL_REPEATED);
+
+        for field in [optional, member, map] {
+            let shapes = extra_field_shapes(field.clone(), "/test/{data}").unwrap();
+            let shape = &shapes.request_shapes[0];
+
+            assert!(
+                matches!(
+                    &shape.body_shape,
+                    Some(RequestPartShape::PartialRequest { rust_type, fields })
+                        if rust_type.as_str() == "crate::proto::test::v1::ExtraRequest"
+                            && fields.len() == 1
+                            && fields[0].field.name.as_ref() == field.name.as_deref().unwrap()
+                ),
+                "{field:?}"
+            );
+            assert!(shapes.generated_dtos.is_empty());
+        }
+    }
+
+    #[test]
+    fn optional_message_fields_still_use_a_generated_dto() {
+        let mut optional = field("nested", 2, Type::TYPE_MESSAGE, Some(".test.v1.Nested"));
+        optional.proto3_optional = Some(true);
+        optional.oneof_index = Some(0);
+
+        let shapes = extra_field_shapes(optional, "/test/{data}").unwrap();
+
+        assert!(matches!(
+            &shapes.request_shapes[0].body_shape,
+            Some(RequestPartShape::GeneratedDto { .. })
+        ));
+    }
+
+    #[test]
+    fn a_oneof_member_in_the_path_settles_the_oneof() {
+        let mut member = field("choice", 2, Type::TYPE_STRING, None);
+        member.oneof_index = Some(0);
+
+        let shapes = extra_field_shapes(member, "/test/{other}").unwrap();
+        let shape = &shapes.request_shapes[0];
+
+        assert!(matches!(
+            &shape.body_shape,
+            Some(RequestPartShape::GeneratedDto { fields, .. })
+                if fields.iter().map(|field| field.field.name.as_ref()).collect::<Vec<_>>()
+                    == vec!["data"]
+        ));
+        let RequestReconstruction::FromParts { fields } = &shape.reconstruction else {
+            panic!("expected parts");
+        };
+        assert_eq!(
+            fields
+                .iter()
+                .map(|field| (field.field.as_ref(), field.source))
+                .collect::<Vec<_>>(),
+            vec![("data", FieldSource::Body), ("other", FieldSource::Path)]
+        );
+        assert!(matches!(
+            &fields[1].slot,
+            FieldSlot::Oneof { name, variant }
+                if name.as_ref() == "pick"
+                    && variant.as_str()
+                        == "crate::proto::test::v1::__buffa::oneof::extra_request::Pick::Other"
+        ));
+    }
+
+    #[test]
     fn google_protobuf_empty_plans_as_empty_request() {
         let ir = build_ir(&request(vec![
             FileDescriptorProto {
@@ -960,6 +1154,47 @@ mod tests {
             service: vec![service(methods)],
             ..Default::default()
         }
+    }
+
+    /// Plans a `body: "*"` method whose request holds `data`, `extra` and
+    /// `other`, where `other` shares the `pick` oneof with `extra` if it is a
+    /// member of it.
+    fn extra_field_shapes(extra: FieldDescriptorProto, path: &str) -> CodegenResult<FileShapes> {
+        let mut file = test_file(vec![method(
+            "PostExtra",
+            ".test.v1.ExtraRequest",
+            http_rule(4, path, Some("*")),
+        )]);
+        let mut fields = vec![field("data", 1, Type::TYPE_STRING, None), extra.clone()];
+        if extra.oneof_index.is_some() && extra.proto3_optional.is_none() && path.contains("other")
+        {
+            let mut other = field("other", 3, Type::TYPE_STRING, None);
+            other.oneof_index = extra.oneof_index;
+            fields.push(other);
+        }
+        file.message_type.push(DescriptorProto {
+            name: Some("ExtraRequest".into()),
+            field: fields,
+            oneof_decl: vec![OneofDescriptorProto {
+                name: Some("pick".into()),
+                ..Default::default()
+            }],
+            ..Default::default()
+        });
+        file.message_type.push(DescriptorProto {
+            name: Some("LabelsEntry".into()),
+            field: vec![
+                field("key", 1, Type::TYPE_STRING, None),
+                field("value", 2, Type::TYPE_STRING, None),
+            ],
+            options: MessageField::some(MessageOptions {
+                map_entry: Some(true),
+                ..Default::default()
+            }),
+            ..Default::default()
+        });
+        let ir = build_ir(&request(vec![file]))?;
+        plan_file_shapes(&ir, &ir.files[0], &CodegenOptions::default())
     }
 
     fn single_field_file(methods: Vec<MethodDescriptorProto>) -> FileDescriptorProto {

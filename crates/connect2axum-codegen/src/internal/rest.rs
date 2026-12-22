@@ -16,8 +16,8 @@ use crate::internal::ir::{
 use crate::internal::options::CodegenOptions;
 use crate::internal::resolver::TypeResolver;
 use crate::internal::shape::{
-    FieldSource, FileShapes, GeneratedDto, PathField, RequestPartShape, RequestReconstruction,
-    RequestShape, ShapeField, plan_file_shapes,
+    FieldAssignment, FieldSlot, FieldSource, FileShapes, GeneratedDto, PathField, RequestPartShape,
+    RequestReconstruction, RequestShape, ShapeField, plan_file_shapes,
 };
 
 const REST_MODULE_SUFFIX: &str = "_rest";
@@ -604,9 +604,21 @@ fn request_reconstruction_tokens(
         .iter()
         .filter(|field| field.is_nested())
         .map(|field| {
+            if field.inside_oneof {
+                return Err(UniError::from_kind_context(
+                    CodegenErrKind::UnsupportedHttpRule,
+                    format!(
+                        "path field {} of {} must not traverse a oneof",
+                        field.segments.join("."),
+                        shape.method.as_ref()
+                    ),
+                ));
+            }
             let binding = path_field_binding(field, resolver, options)?;
-            let segments = field
-                .segments
+            let value = slot_value(&field.slot, quote! { #binding }, false)?;
+            let (leaf, parents) = field.segments.split_last().expect("nested path segments");
+            let leaf = struct_field_ident(&field.slot, leaf)?;
+            let parents = parents
                 .iter()
                 .map(|segment| {
                     parse_ident(
@@ -615,9 +627,8 @@ fn request_reconstruction_tokens(
                     )
                 })
                 .collect::<CodegenResult<Vec<_>>>()?;
-            let (leaf, parents) = segments.split_last().expect("nested path segments");
             Ok(quote! {
-                #request_value #(.#parents.get_or_insert_default())* .#leaf = #binding;
+                #request_value #(.#parents.get_or_insert_default())* .#leaf = #value;
             })
         })
         .collect::<CodegenResult<Vec<_>>>()?;
@@ -656,28 +667,18 @@ fn request_construction_tokens(
             let assignments = fields
                 .iter()
                 .map(|assignment| {
-                    let field_ident = parse_ident(
-                        &make_field_ident(assignment.field.as_ref()).to_string(),
-                        "request field",
-                    )?;
+                    let field_ident = struct_field_ident(&assignment.slot, &assignment.field)?;
                     let value = field_source_expr(
-                        assignment.field.as_ref(),
-                        assignment.source,
+                        assignment,
                         shape,
                         query_value,
                         body_value,
                         resolver,
                         options,
                     )?;
-                    if assignment.singular_message {
-                        Ok(quote! {
-                            #field_ident: #value.into()
-                        })
-                    } else {
-                        Ok(quote! {
-                            #field_ident: #value
-                        })
-                    }
+                    Ok(quote! {
+                        #field_ident: #value
+                    })
                 })
                 .collect::<CodegenResult<Vec<_>>>()?;
 
@@ -692,50 +693,64 @@ fn request_construction_tokens(
 }
 
 fn field_source_expr(
-    field_name: &str,
-    source: FieldSource,
+    assignment: &FieldAssignment,
     shape: &RequestShape,
     query_value: &Ident,
     body_value: &Ident,
     resolver: &TypeResolver<'_>,
     options: &CodegenOptions,
 ) -> CodegenResult<TokenStream> {
-    match source {
+    match assignment.source {
         FieldSource::Path => {
             let binding = parse_ident(
-                resolver.value_ident(field_name, options).as_ref(),
+                resolver
+                    .value_ident(assignment.field.as_ref(), options)
+                    .as_ref(),
                 "path field binding",
             )?;
-            Ok(quote! { #binding })
+            slot_value(
+                &assignment.slot,
+                quote! { #binding },
+                assignment.singular_message,
+            )
         }
-        FieldSource::Body => part_field_expr(field_name, shape.body_shape.as_ref(), body_value),
-        FieldSource::Query => part_field_expr(field_name, shape.query_shape.as_ref(), query_value),
+        FieldSource::Body => part_field_expr(assignment, shape.body_shape.as_ref(), body_value),
+        FieldSource::Query => part_field_expr(assignment, shape.query_shape.as_ref(), query_value),
     }
 }
 
 fn part_field_expr(
-    field_name: &str,
+    assignment: &FieldAssignment,
     part: Option<&RequestPartShape>,
     binding: &Ident,
 ) -> CodegenResult<TokenStream> {
+    let field_name = assignment.field.as_ref();
     match part {
         Some(RequestPartShape::GeneratedDto { .. }) => {
             let field_ident = parse_ident(
                 &make_field_ident(field_name).to_string(),
                 "generated DTO field",
             )?;
-            Ok(quote! { #binding.#field_ident })
+            slot_value(
+                &assignment.slot,
+                quote! { #binding.#field_ident },
+                assignment.singular_message,
+            )
         }
         Some(RequestPartShape::ExistingMessage { field, .. })
             if field.field.name.as_ref() == field_name =>
         {
-            Ok(quote! { #binding })
+            slot_value(
+                &assignment.slot,
+                quote! { #binding },
+                assignment.singular_message,
+            )
         }
-        Some(RequestPartShape::VerbatimRequest { .. }) => {
-            let field_ident = parse_ident(
-                &make_field_ident(field_name).to_string(),
-                "request part field",
-            )?;
+        // These are the request message, so the struct field moves as it is.
+        Some(
+            RequestPartShape::VerbatimRequest { .. } | RequestPartShape::PartialRequest { .. },
+        ) => {
+            let field_ident = struct_field_ident(&assignment.slot, &assignment.field)?;
             Ok(quote! { #binding.#field_ident })
         }
         _ => Err(UniError::from_kind_context(
@@ -743,6 +758,34 @@ fn part_field_expr(
             format!("request field {field_name} was not found in planned request part"),
         )),
     }
+}
+
+/// Wraps a field's value the way Buffa's message struct stores it.
+fn slot_value(
+    slot: &FieldSlot,
+    value: TokenStream,
+    singular_message: bool,
+) -> CodegenResult<TokenStream> {
+    let value = if singular_message {
+        quote! { #value.into() }
+    } else {
+        value
+    };
+    Ok(match slot {
+        FieldSlot::Plain => value,
+        FieldSlot::Optional => quote! { ::core::option::Option::Some(#value) },
+        FieldSlot::Oneof { variant, .. } => {
+            let variant = parse_path(variant.as_str(), "oneof variant")?;
+            quote! { ::core::option::Option::Some(#variant(#value)) }
+        }
+    })
+}
+
+fn struct_field_ident(slot: &FieldSlot, field_name: &SharedStr) -> CodegenResult<Ident> {
+    parse_ident(
+        &make_field_ident(slot.struct_field(field_name.as_ref())).to_string(),
+        "request field",
+    )
 }
 
 fn path_field_binding(
@@ -762,7 +805,8 @@ fn part_type(part: &RequestPartShape) -> CodegenResult<Type> {
     let rust_type = match part {
         RequestPartShape::VerbatimRequest { rust_type }
         | RequestPartShape::ExistingMessage { rust_type, .. }
-        | RequestPartShape::GeneratedDto { rust_type, .. } => rust_type,
+        | RequestPartShape::GeneratedDto { rust_type, .. }
+        | RequestPartShape::PartialRequest { rust_type, .. } => rust_type,
     };
     parse_type(rust_type.as_str(), "request part type")
 }
@@ -823,7 +867,7 @@ mod tests {
     use buffa::{MessageField, UnknownField, UnknownFieldData};
     use connectrpc_codegen::codegen::descriptor::{
         DescriptorProto, EnumDescriptorProto, FieldDescriptorProto, FileDescriptorProto,
-        MethodDescriptorProto, MethodOptions, ServiceDescriptorProto,
+        MethodDescriptorProto, MethodOptions, OneofDescriptorProto, ServiceDescriptorProto,
         field_descriptor_proto::{Label, Type},
     };
 
@@ -1013,6 +1057,26 @@ pub mod test_service_rest {
     }
 
     #[test]
+    fn nested_path_field_must_not_traverse_a_oneof() {
+        let mut file = choice_test_file();
+        file.service[0].method.push(method(
+            "GetNestedChoice",
+            ".test.v1.ChoiceRequest",
+            http_rule(2, "/nested-choice/{nested.data}", None),
+        ));
+        let request = CodeGeneratorRequest {
+            file_to_generate: vec!["test/v1/test.proto".into()],
+            proto_file: vec![file],
+            ..Default::default()
+        };
+
+        let err = try_generate_rest(&request).unwrap_err();
+
+        assert!(err.to_string().contains("nested.data"));
+        assert!(err.to_string().contains("must not traverse a oneof"));
+    }
+
+    #[test]
     fn equivalent_templates_with_different_fields_share_route_parameters() {
         let mut file = test_file();
         file.service[0].method.push(method(
@@ -1058,7 +1122,7 @@ pub mod test_service_rest {
 
     #[test]
     fn generated_handlers_compile_and_call_service() {
-        let content = generated_content();
+        let content = generated_choice_content();
         let temp_dir = temp_crate_dir();
         fs::create_dir_all(temp_dir.join("src")).expect("temp src dir");
         fs::write(temp_dir.join("Cargo.toml"), temp_cargo_toml()).expect("temp Cargo.toml");
@@ -1218,6 +1282,56 @@ pub mod test_service_rest {
             .as_ref()
             .expect("generated file has content")
             .clone()
+    }
+
+    /// The usual service, with methods whose request holds `optional` fields
+    /// and a oneof.
+    fn generated_choice_content() -> String {
+        let request = CodeGeneratorRequest {
+            file_to_generate: vec!["test/v1/test.proto".into()],
+            proto_file: vec![choice_test_file()],
+            ..Default::default()
+        };
+        let response = try_generate_rest(&request).unwrap();
+        response.file[0].content.clone().unwrap()
+    }
+
+    fn choice_test_file() -> FileDescriptorProto {
+        let mut name = field("name", 2, Type::TYPE_STRING, None);
+        name.oneof_index = Some(0);
+        let mut nested = field("nested", 3, Type::TYPE_MESSAGE, Some(".test.v1.Nested"));
+        nested.oneof_index = Some(0);
+        let mut edits = field("edits", 4, Type::TYPE_BOOL, None);
+        edits.oneof_index = Some(1);
+        edits.proto3_optional = Some(true);
+
+        let mut file = test_file();
+        file.message_type.push(DescriptorProto {
+            name: Some("ChoiceRequest".into()),
+            field: vec![
+                field("token", 1, Type::TYPE_STRING, None),
+                name,
+                nested,
+                edits,
+            ],
+            oneof_decl: ["selection", "_edits"]
+                .map(|name| OneofDescriptorProto {
+                    name: Some(name.into()),
+                    ..Default::default()
+                })
+                .into(),
+            ..Default::default()
+        });
+        file.service[0].method.extend(
+            [
+                ("PostChoice", http_rule(4, "/choice/{token}", Some("*"))),
+                ("PutChoice", http_rule(3, "/choice/{token}", Some("nested"))),
+                ("GetChoice", http_rule(2, "/choice/{name}", None)),
+                ("GetEdits", http_rule(2, "/edits/{edits}", None)),
+            ]
+            .map(|(name, options)| method(name, ".test.v1.ChoiceRequest", options)),
+        );
+        file
     }
 
     fn streaming_content() -> String {
@@ -1830,6 +1944,38 @@ pub mod connect {
                 ) -> impl ::std::future::Future<
                     Output = crate::ServiceResult<crate::proto::test::v1::TestResponse>,
                 > + Send + 'a;
+
+                fn post_choice<'a>(
+                    &'a self,
+                    _ctx: crate::RequestContext,
+                    _request: crate::ServiceRequest<'a, crate::proto::test::v1::ChoiceRequest>,
+                ) -> impl ::std::future::Future<
+                    Output = crate::ServiceResult<crate::proto::test::v1::TestResponse>,
+                > + Send + 'a;
+
+                fn put_choice<'a>(
+                    &'a self,
+                    _ctx: crate::RequestContext,
+                    _request: crate::ServiceRequest<'a, crate::proto::test::v1::ChoiceRequest>,
+                ) -> impl ::std::future::Future<
+                    Output = crate::ServiceResult<crate::proto::test::v1::TestResponse>,
+                > + Send + 'a;
+
+                fn get_choice<'a>(
+                    &'a self,
+                    _ctx: crate::RequestContext,
+                    _request: crate::ServiceRequest<'a, crate::proto::test::v1::ChoiceRequest>,
+                ) -> impl ::std::future::Future<
+                    Output = crate::ServiceResult<crate::proto::test::v1::TestResponse>,
+                > + Send + 'a;
+
+                fn get_edits<'a>(
+                    &'a self,
+                    _ctx: crate::RequestContext,
+                    _request: crate::ServiceRequest<'a, crate::proto::test::v1::ChoiceRequest>,
+                ) -> impl ::std::future::Future<
+                    Output = crate::ServiceResult<crate::proto::test::v1::TestResponse>,
+                > + Send + 'a;
             }
         }
     }
@@ -1865,8 +2011,26 @@ pub mod proto {
 
             impl crate::Encodable<TestResponse> for TestResponse {}
 
+            #[derive(Clone, Debug, Default, Eq, PartialEq, serde::Deserialize)]
+            pub struct ChoiceRequest {
+                pub token: ::std::string::String,
+                pub edits: ::core::option::Option<bool>,
+                pub selection: ::core::option::Option<__buffa::oneof::choice_request::Selection>,
+            }
+
             pub mod __buffa {
+                pub mod oneof {
+                    pub mod choice_request {
+                        #[derive(Clone, Debug, Eq, PartialEq, serde::Deserialize)]
+                        pub enum Selection {
+                            Name(::std::string::String),
+                            Nested(::std::boxed::Box<super::super::super::Nested>),
+                        }
+                    }
+                }
+
                 pub mod view {
+                    pub struct ChoiceRequestView<'a>(::std::marker::PhantomData<&'a ()>);
                     pub struct TestRequestView<'a>(::std::marker::PhantomData<&'a ()>);
                     pub struct EmptyRequestView<'a>(::std::marker::PhantomData<&'a ()>);
                 }
@@ -1874,6 +2038,10 @@ pub mod proto {
 
             impl crate::view::MessageView<'static> for __buffa::view::TestRequestView<'static> {
                 type Owned = TestRequest;
+            }
+
+            impl crate::view::MessageView<'static> for __buffa::view::ChoiceRequestView<'static> {
+                type Owned = ChoiceRequest;
             }
 
             impl crate::view::MessageView<'static> for __buffa::view::EmptyRequestView<'static> {
@@ -1898,13 +2066,17 @@ mod generated_handler_tests {
 
     use crate::ProtoQuery as Query;
     use crate::extract::{Path, State};
-    use crate::proto::test::v1::{EmptyRequest, Nested, TestRequest, TestResponse, Tester};
+    use crate::proto::test::v1::__buffa::oneof::choice_request::Selection;
+    use crate::proto::test::v1::{
+        ChoiceRequest, EmptyRequest, Nested, TestRequest, TestResponse, Tester,
+    };
     use crate::{Extensions, HeaderMap, Json, Response, ServiceResult};
 
     #[derive(Clone, Debug, Eq, PartialEq)]
     enum Call {
         Test(TestRequest),
         Empty(EmptyRequest),
+        Choice(ChoiceRequest),
     }
 
     #[derive(Default)]
@@ -1966,6 +2138,38 @@ mod generated_handler_tests {
             request: crate::ServiceRequest<'a, crate::proto::test::v1::EmptyRequest>,
         ) -> impl Future<Output = ServiceResult<TestResponse>> + Send + 'a {
             async move { self.respond(Call::Empty(request.to_owned_message())) }
+        }
+
+        fn post_choice<'a>(
+            &'a self,
+            _ctx: crate::RequestContext,
+            request: crate::ServiceRequest<'a, crate::proto::test::v1::ChoiceRequest>,
+        ) -> impl Future<Output = ServiceResult<TestResponse>> + Send + 'a {
+            async move { self.respond(Call::Choice(request.to_owned_message())) }
+        }
+
+        fn put_choice<'a>(
+            &'a self,
+            _ctx: crate::RequestContext,
+            request: crate::ServiceRequest<'a, crate::proto::test::v1::ChoiceRequest>,
+        ) -> impl Future<Output = ServiceResult<TestResponse>> + Send + 'a {
+            async move { self.respond(Call::Choice(request.to_owned_message())) }
+        }
+
+        fn get_choice<'a>(
+            &'a self,
+            _ctx: crate::RequestContext,
+            request: crate::ServiceRequest<'a, crate::proto::test::v1::ChoiceRequest>,
+        ) -> impl Future<Output = ServiceResult<TestResponse>> + Send + 'a {
+            async move { self.respond(Call::Choice(request.to_owned_message())) }
+        }
+
+        fn get_edits<'a>(
+            &'a self,
+            _ctx: crate::RequestContext,
+            request: crate::ServiceRequest<'a, crate::proto::test::v1::ChoiceRequest>,
+        ) -> impl Future<Output = ServiceResult<TestResponse>> + Send + 'a {
+            async move { self.respond(Call::Choice(request.to_owned_message())) }
         }
     }
 
@@ -2070,6 +2274,66 @@ mod generated_handler_tests {
 
         assert_eq!(response.status, 200);
         assert_eq!(service.calls(), vec![Call::Test(request)]);
+    }
+
+    #[test]
+    fn optional_and_oneof_fields_are_reconstructed_from_every_part() {
+        let service = Arc::new(RecordingService::default());
+        let nested = Nested {
+            data: "body".to_owned(),
+        };
+        let choice = |token: &str, edits, selection| ChoiceRequest {
+            token: token.to_owned(),
+            edits,
+            selection: Some(selection),
+        };
+
+        // The path wins over the same field in the body.
+        block_on(crate::test_service_rest::post_choice(
+            State(service.clone()),
+            Path("path".to_owned()),
+            HeaderMap,
+            Extensions,
+            Json(choice("body", Some(false), Selection::Name("a".to_owned()))),
+        ));
+        block_on(crate::test_service_rest::put_choice(
+            State(service.clone()),
+            Path("path".to_owned()),
+            Query(ChoiceRequest {
+                edits: Some(true),
+                ..Default::default()
+            }),
+            HeaderMap,
+            Extensions,
+            Json(nested.clone()),
+        ));
+        block_on(crate::test_service_rest::get_choice(
+            State(service.clone()),
+            Path("b".to_owned()),
+            Query(ChoiceRequest {
+                token: "query".to_owned(),
+                ..Default::default()
+            }),
+            HeaderMap,
+            Extensions,
+        ));
+        block_on(crate::test_service_rest::get_edits(
+            State(service.clone()),
+            Path(false),
+            Query(choice("query", None, Selection::Name("c".to_owned()))),
+            HeaderMap,
+            Extensions,
+        ));
+
+        assert_eq!(
+            service.calls(),
+            vec![
+                Call::Choice(choice("path", Some(false), Selection::Name("a".to_owned()))),
+                Call::Choice(choice("path", Some(true), Selection::Nested(nested.into()))),
+                Call::Choice(choice("query", None, Selection::Name("b".to_owned()))),
+                Call::Choice(choice("query", Some(false), Selection::Name("c".to_owned()))),
+            ]
+        );
     }
 
     #[test]

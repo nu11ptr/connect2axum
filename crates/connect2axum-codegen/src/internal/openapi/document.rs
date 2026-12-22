@@ -398,7 +398,11 @@ fn patch_file_generated_body_shapes(
     let shapes = plan_file_shapes(ir, file, codegen_options)?;
 
     for shape in &shapes.request_shapes {
-        let Some(RequestPartShape::GeneratedDto { fields, .. }) = shape.body_shape.as_ref() else {
+        let Some(
+            RequestPartShape::GeneratedDto { fields, .. }
+            | RequestPartShape::PartialRequest { fields, .. },
+        ) = shape.body_shape.as_ref()
+        else {
             continue;
         };
         let Some(method) = file
