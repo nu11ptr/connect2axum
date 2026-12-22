@@ -11,7 +11,7 @@ use crate::error::{CodegenErrKind, CodegenResult};
 use crate::internal::guardrails::{ensure_unique_generated_identifiers, ensure_unique_routes};
 use crate::internal::http::axum_route_path;
 use crate::internal::ir::{
-    CommentSet, DescriptorIr, Field, FieldKind, FieldLabel, HttpVerb, Method, ProtoFile, Service,
+    CommentSet, DescriptorIr, FieldKind, FieldLabel, HttpVerb, Method, ProtoFile, Service,
 };
 use crate::internal::options::CodegenOptions;
 use crate::internal::resolver::TypeResolver;
@@ -442,11 +442,16 @@ fn dto_tokens(dto: &GeneratedDto) -> CodegenResult<TokenStream> {
         .iter()
         .map(dto_field_tokens)
         .collect::<CodegenResult<Vec<_>>>()?;
+    let container = if dto.bare {
+        quote! { transparent }
+    } else {
+        quote! { default }
+    };
 
     Ok(quote! {
         #(#comments)*
         #[derive(Clone, Debug, Default, serde::Deserialize)]
-        #[serde(default)]
+        #[serde(#container)]
         pub struct #dto_ident {
             #(#fields),*
         }
@@ -460,7 +465,7 @@ fn dto_field_tokens(field: &ShapeField) -> CodegenResult<TokenStream> {
         "DTO field",
     )?;
     let field_type = parse_type(field.rust_type.as_str(), "DTO field type")?;
-    let serde_attrs = serde_field_attrs(&field.field)?;
+    let serde_attrs = serde_field_attrs(field)?;
 
     Ok(quote! {
         #(#comments)*
@@ -469,7 +474,8 @@ fn dto_field_tokens(field: &ShapeField) -> CodegenResult<TokenStream> {
     })
 }
 
-fn serde_field_attrs(field: &Field) -> CodegenResult<Vec<TokenStream>> {
+fn serde_field_attrs(shape_field: &ShapeField) -> CodegenResult<Vec<TokenStream>> {
+    let field = &shape_field.field;
     let json_name = field.json_name.as_ref();
     let proto_name = field.name.as_ref();
     let alias = if json_name == proto_name {
@@ -477,10 +483,10 @@ fn serde_field_attrs(field: &Field) -> CodegenResult<Vec<TokenStream>> {
     } else {
         quote! { , alias = #proto_name }
     };
-    let with = serde_with_module(field)
+    let with = serde_with_module(shape_field)
         .map(|module| quote! { , with = #module })
         .unwrap_or_default();
-    let deserialize_with = serde_deserialize_with(field)
+    let deserialize_with = serde_deserialize_with(shape_field)
         .map(|module| quote! { , deserialize_with = #module })
         .unwrap_or_default();
 
@@ -489,7 +495,16 @@ fn serde_field_attrs(field: &Field) -> CodegenResult<Vec<TokenStream>> {
     }])
 }
 
-fn serde_with_module(field: &Field) -> Option<&'static str> {
+fn serde_with_module(shape_field: &ShapeField) -> Option<&'static str> {
+    if let Some(value) = &shape_field.map_value {
+        return Some(match value {
+            FieldKind::Enum(_) => "::buffa::json_helpers::map_enum",
+            FieldKind::Message(_) => "::buffa::json_helpers::string_key_map",
+            _ => "::buffa::json_helpers::proto_map",
+        });
+    }
+
+    let field = &shape_field.field;
     if field.label == Some(FieldLabel::Repeated) {
         return Some(match field.kind {
             FieldKind::Enum(_) => "::buffa::json_helpers::repeated_enum",
@@ -516,8 +531,8 @@ fn serde_with_module(field: &Field) -> Option<&'static str> {
     }
 }
 
-fn serde_deserialize_with(field: &Field) -> Option<&'static str> {
-    if field.label == Some(FieldLabel::Repeated) && serde_with_module(field).is_none() {
+fn serde_deserialize_with(field: &ShapeField) -> Option<&'static str> {
+    if field.field.label == Some(FieldLabel::Repeated) && serde_with_module(field).is_none() {
         Some("::buffa::json_helpers::null_as_default")
     } else {
         None
@@ -1304,6 +1319,8 @@ pub mod test_service_rest {
         let mut edits = field("edits", 4, Type::TYPE_BOOL, None);
         edits.oneof_index = Some(1);
         edits.proto3_optional = Some(true);
+        let mut rows = field("rows", 5, Type::TYPE_MESSAGE, Some(".test.v1.Nested"));
+        rows.label = Some(Label::LABEL_REPEATED);
 
         let mut file = test_file();
         file.message_type.push(DescriptorProto {
@@ -1313,6 +1330,7 @@ pub mod test_service_rest {
                 name,
                 nested,
                 edits,
+                rows,
             ],
             oneof_decl: ["selection", "_edits"]
                 .map(|name| OneofDescriptorProto {
@@ -1328,6 +1346,7 @@ pub mod test_service_rest {
                 ("PutChoice", http_rule(3, "/choice/{token}", Some("nested"))),
                 ("GetChoice", http_rule(2, "/choice/{name}", None)),
                 ("GetEdits", http_rule(2, "/edits/{edits}", None)),
+                ("PutRows", http_rule(3, "/rows/{token}", Some("rows"))),
             ]
             .map(|(name, options)| method(name, ".test.v1.ChoiceRequest", options)),
         );
@@ -1877,6 +1896,16 @@ pub mod json_helpers {
         }
     }
 
+    pub mod proto_seq {
+        pub fn deserialize<'de, T, D>(d: D) -> Result<::std::vec::Vec<T>, D::Error>
+        where
+            T: serde::Deserialize<'de>,
+            D: serde::Deserializer<'de>,
+        {
+            serde::Deserialize::deserialize(d)
+        }
+    }
+
     pub mod proto_enum {
         pub fn deserialize<'de, E, D>(d: D) -> Result<crate::EnumValue<E>, D::Error>
         where
@@ -1976,6 +2005,14 @@ pub mod connect {
                 ) -> impl ::std::future::Future<
                     Output = crate::ServiceResult<crate::proto::test::v1::TestResponse>,
                 > + Send + 'a;
+
+                fn put_rows<'a>(
+                    &'a self,
+                    _ctx: crate::RequestContext,
+                    _request: crate::ServiceRequest<'a, crate::proto::test::v1::ChoiceRequest>,
+                ) -> impl ::std::future::Future<
+                    Output = crate::ServiceResult<crate::proto::test::v1::TestResponse>,
+                > + Send + 'a;
             }
         }
     }
@@ -2016,6 +2053,7 @@ pub mod proto {
                 pub token: ::std::string::String,
                 pub edits: ::core::option::Option<bool>,
                 pub selection: ::core::option::Option<__buffa::oneof::choice_request::Selection>,
+                pub rows: ::std::vec::Vec<Nested>,
             }
 
             pub mod __buffa {
@@ -2171,6 +2209,14 @@ mod generated_handler_tests {
         ) -> impl Future<Output = ServiceResult<TestResponse>> + Send + 'a {
             async move { self.respond(Call::Choice(request.to_owned_message())) }
         }
+
+        fn put_rows<'a>(
+            &'a self,
+            _ctx: crate::RequestContext,
+            request: crate::ServiceRequest<'a, crate::proto::test::v1::ChoiceRequest>,
+        ) -> impl Future<Output = ServiceResult<TestResponse>> + Send + 'a {
+            async move { self.respond(Call::Choice(request.to_owned_message())) }
+        }
     }
 
     #[test]
@@ -2286,6 +2332,7 @@ mod generated_handler_tests {
             token: token.to_owned(),
             edits,
             selection: Some(selection),
+            rows: Vec::new(),
         };
 
         // The path wins over the same field in the body.
@@ -2333,6 +2380,41 @@ mod generated_handler_tests {
                 Call::Choice(choice("query", None, Selection::Name("b".to_owned()))),
                 Call::Choice(choice("query", Some(false), Selection::Name("c".to_owned()))),
             ]
+        );
+    }
+
+    #[test]
+    fn repeated_message_body_is_the_bare_list() {
+        let service = Arc::new(RecordingService::default());
+        let rows = vec![Nested {
+            data: "row".to_owned(),
+        }];
+
+        block_on(crate::test_service_rest::put_rows(
+            State(service.clone()),
+            Path("path".to_owned()),
+            Query(ChoiceRequest::default()),
+            HeaderMap,
+            Extensions,
+            Json(
+                serde::Deserialize::deserialize(
+                    serde::de::value::SeqDeserializer::<_, serde::de::value::Error>::new(
+                        rows.iter().map(|row| {
+                            std::collections::HashMap::from([("data", row.data.as_str())])
+                        }),
+                    ),
+                )
+                .expect("a bare list"),
+            ),
+        ));
+
+        assert_eq!(
+            service.calls(),
+            vec![Call::Choice(ChoiceRequest {
+                token: "path".to_owned(),
+                rows,
+                ..Default::default()
+            })]
         );
     }
 

@@ -90,6 +90,12 @@ and query. A path cannot go through a message that is itself a oneof member.
 Query parameters accept dotted paths into nested messages, using protobuf or
 JSON field names: `?datasource.symbol.exchange=NASDAQ&datasource.workspaceName=demo`.
 
+## Body Fields
+
+`body: "field"` reads the JSON body as the value of a message, repeated message
+or map field: an object, a list or a map, without the field's name. For other
+fields the body is an object that holds the field, such as `{"ids": ["1"]}`.
+
 ## Plugin Options
 
 Options are passed as comma-separated `name=value` pairs in `buf.gen.yaml`.

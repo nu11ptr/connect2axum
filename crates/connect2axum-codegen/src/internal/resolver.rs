@@ -152,6 +152,20 @@ impl<'a> TypeResolver<'a> {
         }
     }
 
+    pub fn map_rust_type(&self, key: &Field, value: &Field) -> CodegenResult<RustPath> {
+        let key = self.field_rust_type(key)?;
+        let value = match &value.kind {
+            FieldKind::Message(type_name) => self.owned_message_type(type_name.as_ref())?,
+            FieldKind::Bytes => RustPath::new("::std::vec::Vec<u8>"),
+            _ => self.field_rust_type(value)?,
+        };
+        Ok(RustPath::new(format!(
+            "::buffa::__private::HashMap<{}, {}>",
+            key.as_str(),
+            value.as_str()
+        )))
+    }
+
     pub fn proto_type_path(&self, proto_type: &str) -> CodegenResult<RustPath> {
         self.buffa_owned_path(proto_type)
     }

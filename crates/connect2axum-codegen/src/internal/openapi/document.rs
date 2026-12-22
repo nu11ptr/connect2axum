@@ -399,7 +399,12 @@ fn patch_file_generated_body_shapes(
 
     for shape in &shapes.request_shapes {
         let Some(
-            RequestPartShape::GeneratedDto { fields, .. }
+            // grpc-gateway describes a bare body correctly.
+            RequestPartShape::GeneratedDto {
+                fields,
+                bare: false,
+                ..
+            }
             | RequestPartShape::PartialRequest { fields, .. },
         ) = shape.body_shape.as_ref()
         else {

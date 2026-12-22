@@ -34,6 +34,8 @@ pub struct RequestShape {
 pub struct ShapeField {
     pub field: Field,
     pub rust_type: RustPath,
+    /// The value type of a `map` field.
+    pub map_value: Option<FieldKind>,
 }
 
 /// A path variable bound to a field of the request message. Nested variables
@@ -88,6 +90,7 @@ pub enum RequestPartShape {
         name: SharedStr,
         rust_type: RustPath,
         fields: Vec<ShapeField>,
+        bare: bool,
     },
     /// Some fields of the request, read as the whole request message because a
     /// generated DTO cannot hold one of them. Other fields are ignored.
@@ -130,6 +133,9 @@ pub struct GeneratedDto {
     pub source_message: SharedStr,
     pub comments: CommentSet,
     pub fields: Vec<ShapeField>,
+    /// True when the JSON is the value of the only field, not an object that
+    /// holds the field.
+    pub bare: bool,
 }
 
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
@@ -353,7 +359,16 @@ impl<'a> RequestPlanner<'a> {
                 })?;
 
                 if let FieldKind::Message(type_name) = field.kind.clone() {
+                    let repeated = field.label == Some(FieldLabel::Repeated);
                     let shape_field = self.shape_field(field)?;
+                    if repeated {
+                        return Ok(Some(self.generated_dto_part(
+                            GeneratedDtoKind::Body,
+                            &work.message,
+                            vec![shape_field],
+                            true,
+                        )));
+                    }
                     return Ok(Some(RequestPartShape::ExistingMessage {
                         rust_type: self.resolver.owned_message_type(type_name.as_ref())?,
                         field: shape_field,
@@ -412,25 +427,41 @@ impl<'a> RequestPlanner<'a> {
             });
         }
 
-        let dto = self.get_or_create_dto(kind, source_message, fields);
-        Ok(RequestPartShape::GeneratedDto {
+        Ok(self.generated_dto_part(kind, source_message, fields, false))
+    }
+
+    fn generated_dto_part(
+        &mut self,
+        kind: GeneratedDtoKind,
+        source_message: &Message,
+        fields: Vec<ShapeField>,
+        bare: bool,
+    ) -> RequestPartShape {
+        let dto = self.get_or_create_dto(kind, source_message, fields, bare);
+        RequestPartShape::GeneratedDto {
             name: dto.name.clone(),
             rust_type: dto.rust_type.clone(),
             fields: dto.fields.clone(),
-        })
+            bare,
+        }
     }
 
     /// Returns whether a generated DTO field has the type Buffa gives `field`.
-    /// It does not for `optional` scalars, oneof members and maps.
+    /// It does not for `optional` scalars, oneof members and maps, nor for
+    /// `bytes`, whose type depends on Buffa's options.
     fn fits_dto(&self, field: &Field) -> bool {
-        let is_map = match &field.kind {
-            FieldKind::Message(name) => self
-                .ir
-                .message(name.as_ref())
-                .is_some_and(|message| message.map_entry),
-            _ => false,
-        };
-        !is_map && field.oneof.is_none() && !is_optional_scalar(field)
+        self.map_key_value(field).is_none()
+            && field.oneof.is_none()
+            && field.kind != FieldKind::Bytes
+            && !is_optional_scalar(field)
+    }
+
+    /// The key and value fields of a `map` field.
+    fn map_key_value(&self, field: &Field) -> Option<(&'a Field, &'a Field)> {
+        match &field.kind {
+            FieldKind::Message(name) => self.ir.message(name.as_ref())?.map_key_value(),
+            _ => None,
+        }
     }
 
     fn field_slot(&self, message: &Message, field: &Field) -> CodegenResult<FieldSlot> {
@@ -455,13 +486,14 @@ impl<'a> RequestPlanner<'a> {
         kind: GeneratedDtoKind,
         source_message: &Message,
         fields: Vec<ShapeField>,
+        bare: bool,
     ) -> GeneratedDto {
         let registry_key = (kind, source_message.full_name.clone());
         let messages = self.dto_registry.entry(registry_key).or_default();
 
         if let Some(existing) = messages
             .iter()
-            .find(|dto| same_shape_fields(&dto.fields, &fields))
+            .find(|dto| dto.bare == bare && same_shape_fields(&dto.fields, &fields))
         {
             return existing.clone();
         }
@@ -474,6 +506,7 @@ impl<'a> RequestPlanner<'a> {
             source_message: source_message.full_name.clone(),
             comments: source_message.comments.clone(),
             fields,
+            bare,
         };
         messages.push(dto.clone());
         self.generated_dtos.push(dto.clone());
@@ -481,8 +514,16 @@ impl<'a> RequestPlanner<'a> {
     }
 
     fn shape_field(&self, field: Field) -> CodegenResult<ShapeField> {
-        let rust_type = self.resolver.field_rust_type(&field)?;
-        Ok(ShapeField { field, rust_type })
+        let map = self.map_key_value(&field);
+        let rust_type = match map {
+            Some((key, value)) => self.resolver.map_rust_type(key, value)?,
+            None => self.resolver.field_rust_type(&field)?,
+        };
+        Ok(ShapeField {
+            field,
+            rust_type,
+            map_value: map.map(|(_, value)| value.kind.clone()),
+        })
     }
 
     fn shape_fields(&self, fields: Vec<Field>) -> CodegenResult<Vec<ShapeField>> {
@@ -881,6 +922,40 @@ mod tests {
     }
 
     #[test]
+    fn repeated_message_and_map_body_fields_are_read_bare() {
+        let mut rows = field("rows", 2, Type::TYPE_MESSAGE, Some(".test.v1.Nested"));
+        rows.label = Some(Label::LABEL_REPEATED);
+        let mut labels = field(
+            "labels",
+            2,
+            Type::TYPE_MESSAGE,
+            Some(".test.v1.LabelsEntry"),
+        );
+        labels.label = Some(Label::LABEL_REPEATED);
+
+        for (field, rust_type) in [
+            (rows, "::std::vec::Vec<crate::proto::test::v1::Nested>"),
+            (
+                labels,
+                "::buffa::__private::HashMap<::std::string::String, ::std::string::String>",
+            ),
+        ] {
+            let name = field.name.clone().unwrap();
+            let shapes = extra_field_shapes(field, "/test/{data}", &name).unwrap();
+
+            assert!(
+                matches!(
+                    &shapes.request_shapes[0].body_shape,
+                    Some(RequestPartShape::GeneratedDto { fields, bare: true, .. })
+                        if fields.len() == 1 && fields[0].rust_type.as_str() == rust_type
+                ),
+                "{name}"
+            );
+            assert!(shapes.request_shapes[0].query_shape.is_none());
+        }
+    }
+
+    #[test]
     fn body_wildcard_uses_original_request_without_query_fields() {
         let ir = build_ir(&request(vec![test_file(vec![method(
             "PatchAll",
@@ -938,8 +1013,10 @@ mod tests {
         );
         map.label = Some(Label::LABEL_REPEATED);
 
-        for field in [optional, member, map] {
-            let shapes = extra_field_shapes(field.clone(), "/test/{data}").unwrap();
+        let bytes = field("raw", 2, Type::TYPE_BYTES, None);
+
+        for field in [optional, member, map, bytes] {
+            let shapes = extra_field_shapes(field.clone(), "/test/{data}", "*").unwrap();
             let shape = &shapes.request_shapes[0];
 
             assert!(
@@ -962,7 +1039,7 @@ mod tests {
         optional.proto3_optional = Some(true);
         optional.oneof_index = Some(0);
 
-        let shapes = extra_field_shapes(optional, "/test/{data}").unwrap();
+        let shapes = extra_field_shapes(optional, "/test/{data}", "*").unwrap();
 
         assert!(matches!(
             &shapes.request_shapes[0].body_shape,
@@ -975,7 +1052,7 @@ mod tests {
         let mut member = field("choice", 2, Type::TYPE_STRING, None);
         member.oneof_index = Some(0);
 
-        let shapes = extra_field_shapes(member, "/test/{other}").unwrap();
+        let shapes = extra_field_shapes(member, "/test/{other}", "*").unwrap();
         let shape = &shapes.request_shapes[0];
 
         assert!(matches!(
@@ -1156,14 +1233,18 @@ mod tests {
         }
     }
 
-    /// Plans a `body: "*"` method whose request holds `data`, `extra` and
+    /// Plans a method whose request holds `data`, `extra` and
     /// `other`, where `other` shares the `pick` oneof with `extra` if it is a
     /// member of it.
-    fn extra_field_shapes(extra: FieldDescriptorProto, path: &str) -> CodegenResult<FileShapes> {
+    fn extra_field_shapes(
+        extra: FieldDescriptorProto,
+        path: &str,
+        body: &str,
+    ) -> CodegenResult<FileShapes> {
         let mut file = test_file(vec![method(
             "PostExtra",
             ".test.v1.ExtraRequest",
-            http_rule(4, path, Some("*")),
+            http_rule(4, path, Some(body)),
         )]);
         let mut fields = vec![field("data", 1, Type::TYPE_STRING, None), extra.clone()];
         if extra.oneof_index.is_some() && extra.proto3_optional.is_none() && path.contains("other")
