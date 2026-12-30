@@ -211,6 +211,28 @@ let app = axum::Router::new().merge(rest).merge(mcp);
 - Request headers and axum request extensions reach the service through the
   Connect `RequestContext`, as they do for REST.
 
+## Calling Tools Without A Server
+
+The generated tool sets also work without MCP, such as for a chat that runs in
+the same process and hands the tools to a model itself:
+
+```rust
+let tools = mcp::invoice_service_mcp::make_tools(invoices.clone());
+for tool in tools.tools() {
+    // tool.name(), tool.description_text(), tool.input_schema()
+}
+let ctx = connect2axum::request_context(headers, extensions);
+let result = tools.call("InvoiceService_GetInvoice", ctx, arguments).await;
+```
+
+- `call` does not ask the user. Check `Tool::needs_confirmation` first.
+- No HTTP layer runs, so put what yours would add, such as an authenticated
+  identity, into the extensions.
+- `ToolResult::value` is what a client gets as the structured result, and
+  `ToolResult::is_error` tells whether the call failed.
+- A tool written by hand, such as one that sums up a stream, answers with
+  `ToolResult::new`, or with `error_result` when it fails.
+
 ## Authentication
 
 Authentication belongs in an HTTP layer in front of the MCP route, as for

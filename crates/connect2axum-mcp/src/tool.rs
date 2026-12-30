@@ -60,6 +60,18 @@ impl Tool {
         self.name.as_ref()
     }
 
+    /// The description shown to the model, when there is one.
+    #[must_use]
+    pub fn description_text(&self) -> Option<&str> {
+        self.description.as_deref()
+    }
+
+    /// The JSON Schema of the arguments, as JSON text.
+    #[must_use]
+    pub fn input_schema(&self) -> &str {
+        self.input_schema.as_ref()
+    }
+
     /// Whether calls need the user's confirmation.
     #[must_use]
     pub fn needs_confirmation(&self) -> bool {
@@ -73,6 +85,30 @@ impl Tool {
 pub struct ToolResult {
     pub(crate) value: Value,
     pub(crate) is_error: bool,
+}
+
+impl ToolResult {
+    /// The result of a tool that was written by hand, such as a summary of a
+    /// stream. Failures are made by [`error_result`].
+    #[must_use]
+    pub fn new(value: Value) -> Self {
+        Self {
+            value,
+            is_error: false,
+        }
+    }
+
+    /// The response as ProtoJSON, or the Connect error JSON of a failed call.
+    #[must_use]
+    pub fn value(&self) -> &Value {
+        &self.value
+    }
+
+    /// Whether the call failed.
+    #[must_use]
+    pub fn is_error(&self) -> bool {
+        self.is_error
+    }
 }
 
 /// Converts a Connect service result into a tool result.
@@ -146,6 +182,26 @@ impl Tools {
     /// The tools in this set, in registration order.
     pub fn tools(&self) -> impl Iterator<Item = &Tool> {
         self.entries.iter().map(|entry| &entry.tool)
+    }
+
+    /// Runs a tool in this process, without an MCP client or server. `None`
+    /// when this set has no tool of that name.
+    ///
+    /// The service sees `ctx` as it would a request's context, so put in what
+    /// the application's HTTP layers would, such as an authenticated identity.
+    ///
+    /// This does not ask the user: check [`Tool::needs_confirmation`] first.
+    pub async fn call(
+        &self,
+        name: &str,
+        ctx: RequestContext,
+        arguments: Map<String, Value>,
+    ) -> Option<ToolResult> {
+        let entry = self
+            .entries
+            .iter()
+            .find(|entry| entry.tool.name() == name)?;
+        Some((entry.handler)(ctx, arguments).await)
     }
 }
 

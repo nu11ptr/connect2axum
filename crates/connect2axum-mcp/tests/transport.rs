@@ -283,6 +283,92 @@ async fn headers_and_extensions_reach_the_connect_context() {
 }
 
 #[tokio::test]
+async fn tools_can_be_read_and_called_without_a_server() {
+    let tools = Tools::builder(Arc::new(Greeter))
+        .tool(
+            Tool::new("Greeter_Greet", GREET_SCHEMA)
+                .description("Greets someone.")
+                .requires_confirmation(),
+            greet,
+        )
+        .tool(Tool::new("Greeter_Plain", GREET_SCHEMA), greet)
+        .build();
+    let listed: Vec<_> = tools.tools().collect();
+    assert_eq!(listed[0].description_text(), Some("Greets someone."));
+    assert_eq!(listed[0].input_schema(), GREET_SCHEMA);
+    assert!(listed[0].needs_confirmation());
+    assert_eq!(listed[1].description_text(), None);
+
+    let call = async |name: &str, arguments: Value| {
+        let mut extensions = http::Extensions::new();
+        extensions.insert(User("ann"));
+        let ctx = connect2axum::request_context(http::HeaderMap::new(), extensions);
+        let Value::Object(arguments) = arguments else {
+            panic!("arguments must be an object")
+        };
+        tools.call(name, ctx, arguments).await
+    };
+
+    // The caller asks the user, so the call itself runs at once
+    let result = call("Greeter_Greet", json!({ "name": "Bo" }))
+        .await
+        .unwrap();
+    assert!(!result.is_error());
+    assert_eq!(result.value()["message"], "Hello, Bo! as ann");
+
+    for arguments in [json!({}), json!({ "name": 1 })] {
+        let result = call("Greeter_Greet", arguments).await.unwrap();
+        assert!(result.is_error());
+        assert_eq!(result.value()["code"], "invalid_argument");
+    }
+
+    assert_eq!(call("Greeter_Missing", json!({})).await, None);
+}
+
+#[tokio::test]
+async fn a_tool_can_be_written_by_hand() {
+    let tools = Tools::builder(Arc::new(2))
+        .tool(
+            Tool::new("Twice", r#"{"type":"object"}"#),
+            async |by: Arc<i64>, _ctx, arguments: serde_json::Map<String, Value>| {
+                ToolResult::new(json!({ "sum": *by * arguments["of"].as_i64().unwrap() }))
+            },
+        )
+        .build();
+    let app = make_router(McpConfig::new("test", "1.0.0"), [tools]).unwrap();
+    let body = call_current(app, "Twice", Some(json!({ "of": 21 }))).await;
+    assert_eq!(body["result"]["structuredContent"]["sum"], 42, "{body}");
+    assert_eq!(body["result"]["isError"], false, "{body}");
+}
+
+#[tokio::test]
+async fn a_tool_set_can_be_wrapped_with_a_check() {
+    let inner = tools();
+    let tool = inner.tools().next().unwrap().clone();
+    let guarded = Tools::builder(Arc::new(inner))
+        .tool(
+            tool,
+            async |tools: Arc<Tools>, ctx, arguments: serde_json::Map<String, Value>| {
+                if arguments.get("name") == Some(&json!("Mallory")) {
+                    return error_result(ConnectError::permission_denied("not allowed"));
+                }
+                tools.call("Greeter_Greet", ctx, arguments).await.unwrap()
+            },
+        )
+        .build();
+    let app = make_router(McpConfig::new("test", "1.0.0"), [guarded]).unwrap();
+
+    let body = call_current(app.clone(), "Greeter_Greet", Some(json!({ "name": "Bo" }))).await;
+    assert_eq!(body["result"]["structuredContent"]["message"], "Hello, Bo!");
+    let body = call_current(app, "Greeter_Greet", Some(json!({ "name": "Mallory" }))).await;
+    assert_eq!(body["result"]["isError"], true, "{body}");
+    assert_eq!(
+        body["result"]["structuredContent"]["code"],
+        "permission_denied"
+    );
+}
+
+#[tokio::test]
 async fn rejects_disallowed_hosts_and_get() {
     let list = rpc(1, "tools/list", json!({ "_meta": current_meta() }));
     let mut request = current_request(&list);
